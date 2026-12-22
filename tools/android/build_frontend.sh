@@ -41,8 +41,8 @@ if [[ ${BB_SKIP_DRIVERS:-} != 1 ]]; then
     bash tools/android/fetch_bundled_drivers.sh >/dev/null \
         || { echo "The bundled GPU drivers are missing or do not match their sha256: bash tools/android/fetch_bundled_drivers.sh (BB_SKIP_DRIVERS=1 builds without them)" >&2; exit 1; }
     mkdir -p "$out/assets/drivers"
-    cp "$drivers"/Turnip_Gen8_V39_Patched.zip "$drivers"/PanVK-android-v3.2-universal-2a9358a.zip "$out/assets/drivers/"
-    # Our Turnip 26.3.0 zip is not packed (V39 Patched is the Adreno driver); it gives the Mesa license text.
+    cp "$drivers"/Turnip_Gen8_V41_patched.zip "$drivers"/PanVK-android-v3.2-universal-2a9358a.zip "$out/assets/drivers/"
+    # Our Turnip 26.3.0 zip is not packed (V41 Patched is the Adreno driver); it gives the Mesa license text.
     { cat tools/android/frontend/THIRD_PARTY_LICENSES.txt tools/android/frontend/DRIVERS_NOTICE.txt
       unzip -p "$drivers/Turnip-android-main-26.3.0-35b085c.zip" LICENSE-mesa.txt
       printf '\n--------------------------------------------------------------------------------\nGNU General Public License, version 3 (StevenMXZ/Adreno-Tools-Drivers)\n--------------------------------------------------------------------------------\n\n'
@@ -73,15 +73,26 @@ steam_libs=$PWD/.local-deps/android/steam-libs
 mapfile -t lib_jars < <(sed "s|^|$steam_libs/jars/|" "$steam_libs/jars.txt")
 mkdir -p "$out/lib/arm64-v8a" && cp "$steam_libs"/jni/*.so "$out/lib/arm64-v8a/"
 # The Rebuild Tool's Android package (fetch_recomp_android.sh, pinned): libbbrecomp.so, the static AArch64 program that builds the game's native code on the
-# phone (AotBuildService runs it from the native library folder: it is extracted, extractNativeLibs is true), and its bundle/ and variants/ files (assets/recomp,
-# copied out to files by RecompAssets) with its licenses appended to the notices. BB_SKIP_RECOMP=1: a development build without it (the app then only
-# imports native code built on a PC).
+# phone (AotBuildService runs it from the native library folder: it is extracted, extractNativeLibs is true), and its bundle/ files (assets/recomp,
+# copied out to files by RecompAssets) with its licenses appended to the notices. The hook and variant catalogs are not the package's: they come from
+# tools/recomp/variants (with their CATALOG_HASH), so the lists belong to the source being built. BB_SKIP_RECOMP=1: a development build without all of
+# it (the app then only imports a ready aot/ pair).
 if [[ ${BB_SKIP_RECOMP:-} != 1 ]]; then
     bash tools/android/fetch_recomp_android.sh >/dev/null \
         || { echo "The Rebuild Tool package is missing or does not match its sha256: bash tools/android/fetch_recomp_android.sh (BB_RECOMP_ANDROID_TARBALL=<file> uses a local one; BB_SKIP_RECOMP=1 builds without it)" >&2; exit 1; }
     recomp=$PWD/.local-deps/android/recomp/android
-    cp "$recomp/libbbrecomp.so" "$out/lib/arm64-v8a/"
-    mkdir -p "$out/assets/recomp" && cp -r "$recomp/bundle" "$recomp/variants" "$recomp/VERSION" "$out/assets/recomp/"
+    # The package names a home folder of the PC that built it (the default helpers folder, unused: --bundle is always given): blanked, same length.
+    python3 -I - "$recomp/libbbrecomp.so" "$out/lib/arm64-v8a/libbbrecomp.so" <<'PY'
+import re, sys
+data = open(sys.argv[1], 'rb').read()
+clean = re.sub(rb'/home/([a-z][a-z0-9_-]*)/', lambda m: b'/home/' + b'x' * len(m.group(1)) + b'/', data)
+assert len(clean) == len(data)
+open(sys.argv[2], 'wb').write(clean)
+PY
+    chmod 755 "$out/lib/arm64-v8a/libbbrecomp.so"
+    mkdir -p "$out/assets/recomp/variants" && cp -r "$recomp/bundle" "$recomp/VERSION" "$out/assets/recomp/"
+    cp tools/recomp/variants/*.txt "$out/assets/recomp/variants/"
+    python3 -I tools/recomp/variants/catalog_hash.py "$out/assets/recomp/variants" > "$out/assets/recomp/variants/CATALOG_HASH"
     [[ -d $recomp/manifest ]] && cp -r "$recomp/manifest" "$out/assets/recomp/" # optional: the PC-made shard manifest
     # The PC-made shard manifest (bb-recomp --manifest-out; hashes and keys only, no game bytes) of Bloodborne 1.09 (CUSA03173), bundled as manifest/<name>.json
     # (RecompAssets picks the first *.json): tools/android/recomp-manifest/CUSA03173-01.09.json, written by the release tool. BB_RECOMP_MANIFEST=<file> bundles another one.
@@ -92,6 +103,7 @@ if [[ ${BB_SKIP_RECOMP:-} != 1 ]]; then
         echo "BB_RECOMP_MANIFEST: no such file: $BB_RECOMP_MANIFEST" >&2; exit 1
     fi
     { printf '\n--------------------------------------------------------------------------------\nBloodborne Android Rebuild Tool (libbbrecomp.so), GPL-3.0-or-later; what it links in\n--------------------------------------------------------------------------------\n\n'
+      printf 'Source: tools/recomp in https://github.com/ducvd89/Bloodborne-Android (the program is the v1.3.0 build, commit 6ebb33b, of\nthe archived repository ducvd89/Bloodborne-android-rebuild-tool; where the notices below name that repository as the source, see tools/recomp).\n\n'
       cat "$recomp/licenses/NOTICES.txt" "$recomp/licenses/ADDITIONAL_TERMS.md"
       for f in LLVM-Apache-2.0-with-LLVM-exception.txt FEX-MIT.txt x87-helpers-NOTICE.txt; do
           printf '\n--------------------------------------------------------------------------------\n%s\n--------------------------------------------------------------------------------\n\n' "$f"
@@ -106,7 +118,7 @@ ndk=${BB_NDK:-$PWD/.local-deps/android/sdk/ndk/29.0.14206865}
 ndk_host=$(basename "$(ndk_llvm "$ndk")")
 [[ -x $ndk/toolchains/llvm/prebuilt/$ndk_host/bin/aarch64-linux-android28-clang ]] \
     || { echo "No NDK: $ndk (tools/android/build_bionic_deps.sh)" >&2; exit 1; }
-"$ndk/toolchains/llvm/prebuilt/$ndk_host/bin/aarch64-linux-android28-clang" -fuse-ld=lld -std=c11 -O2 -g \
+"$ndk/toolchains/llvm/prebuilt/$ndk_host/bin/aarch64-linux-android28-clang" -fuse-ld=lld -std=c11 -O2 -g "-ffile-prefix-map=$HOME/=" "-ffile-prefix-map=$PWD/=" "-ffile-prefix-map=$PWD=." "-ffile-prefix-map=$(cd "$ndk" && pwd -P)/=ndk/" \
     -Wall -Wextra -Werror -fPIC -shared -Wl,-soname,libbbpresent.so -Wl,-z,max-page-size=16384 \
     -Itools/android/present tools/android/frontend/jni/bbpresent/bbpresent.c \
     -landroid -llog -lnativewindow -o "$out/lib/arm64-v8a/libbbpresent.so"

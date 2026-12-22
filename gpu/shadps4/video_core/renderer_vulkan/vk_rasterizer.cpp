@@ -3,8 +3,11 @@
 
 #include <dlfcn.h>
 #include <map>
+#include <mutex>
+#include <set>
 #include <unordered_set>
 #include <xxhash.h>
+#include "video_core/buffer_cache/vram_pressure.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "bbport_timeline.h"
 #include "bbport_sections.h"
@@ -32,6 +35,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_shader_v2.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_threads.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -105,9 +109,24 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    // After the buffer cache: its probes decide whether guest memory is used in place.
+    ReportLabelPath();
+    VideoCore::VramPressure::SetReclaim(&ReclaimMemory, this);
 }
 
-Rasterizer::~Rasterizer() = default;
+Rasterizer::~Rasterizer() {
+    VideoCore::VramPressure::SetReclaim(nullptr, nullptr);
+}
+
+bool Rasterizer::ReclaimMemory(void* rasterizer) {
+    auto& self = *static_cast<Rasterizer*>(rasterizer);
+    // Pending operations run on the thread that records (as PublishSignals): the draw recording
+    // thread, or the GPU command thread while that one is idle.
+    if (!(DrawPipe::OnStageB() || (self.OnStageA() && self.DrawPipeIdle()))) {
+        return false;
+    }
+    return self.scheduler.ReclaimFinished();
+}
 
 bool Rasterizer::HonestLabels() {
     static const bool on = [] {
@@ -341,12 +360,40 @@ bool Rasterizer::WriteTimestampOnGpu(VAddr address, bool end_of_pipe) {
     return timestamps->Write(address, end_of_pipe);
 }
 
-bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
-    static const bool enabled = [] {
+bool Rasterizer::GpuLabelsRequested() {
+    // bbport: off by default (upstream 0.8, 2858a1c): no measured gain from GPU-written labels, and
+    // they are the suspected cause of the heap corruption in upstream #32.
+    static const bool requested = [] {
         const char* env = std::getenv("BB_GPU_LABELS");
-        return !env || env[0] != '0';
+        return env && env[0] && env[0] != '0';
     }();
-    if (!enabled || !VideoCore::GuestInPlace() || !HonestLabels() ||
+    return requested;
+}
+
+bool Rasterizer::PortableGpuLabels() const {
+    static const bool forced = [] {
+        const char* env = std::getenv("BB_GPU_LABELS_PORTABLE");
+        return env && env[0] != '0';
+    }();
+    return forced || !instance.IsBufferMarkerSupported();
+}
+
+void Rasterizer::ReportLabelPath() const {
+    if (!HonestLabels()) {
+        // Copy mode (BB_UMA too): neither path below waits for the GPU.
+        std::printf("GPU: end-of-pipe labels are written by the CPU as the work before them is "
+                    "recorded (no guest memory in place: BB_GPU_LABELS has no effect)\n");
+    } else if (GpuLabelsRequested() && VideoCore::GuestInPlace() && !BbFreeCheck::Enabled()) {
+        std::printf("GPU: end-of-pipe labels are written by the GPU (BB_GPU_LABELS=1; %s)\n",
+                    PortableGpuLabels() ? "portable Vulkan updates" : "AMD buffer markers");
+    } else {
+        std::printf("GPU: end-of-pipe labels are written by a CPU thread after the GPU "
+                    "(BB_GPU_LABELS=1: by the GPU, with guest memory in place)\n");
+    }
+}
+
+bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
+    if (!GpuLabelsRequested() || !VideoCore::GuestInPlace() || !HonestLabels() ||
         BbFreeCheck::Enabled() || (num_bytes != 4 && num_bytes != 8) ||
         address % num_bytes != 0) {
         return false;
@@ -355,18 +402,7 @@ bool Rasterizer::WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes) {
     if (!target) {
         return false;
     }
-    static const bool force_portable = [] {
-        const char* env = std::getenv("BB_GPU_LABELS_PORTABLE");
-        return env && env[0] != '0';
-    }();
-    const bool marker = instance.IsBufferMarkerSupported() && !force_portable;
-    static const bool announced = [&] {
-        std::printf("GPU: end-of-pipe labels are written by the GPU (%s; "
-                    "BB_GPU_LABELS=0: by a CPU thread after the GPU)\n",
-                    marker ? "AMD buffer markers" : "portable Vulkan updates");
-        return true;
-    }();
-    (void)announced;
+    const bool marker = !PortableGpuLabels();
     if (occlusion) {
         occlusion->WriteBeforeLabel(); // the occlusion results before it (stream order)
     }
@@ -1077,6 +1113,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         pipe_regs = liverpool->regs;
         dirty.Clear();
         pipe_synced = true;
+        pipeline_cache.ForgetSelection(); // BB_PIPELINE_MEMO: blocks dropped unseen
     }
     std::array<u16, AmdGpu::RegDirty::NumBlocks> blocks;
     u32 num_blocks = 0;
@@ -1332,6 +1369,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         std::memcpy(out, &liverpool->regs, sizeof(AmdGpu::Regs));
         out += sizeof(AmdGpu::Regs);
     }
+    pipeline_cache.NoteRegsSent(dirty); // BB_PIPELINE_MEMO
     dirty.Clear();
     draw_pipe->Commit(static_cast<u32>(out - start));
     PrintPipeStats();
@@ -1663,6 +1701,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         }
     }
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
+    if (!pipelined) {
+        // BB_PIPELINE_MEMO: no recording thread, so no PostDraw takes the blocks; the remembered
+        // selection does. If the draw pipe is turned on later, its first PostDraw starts from a
+        // full register copy.
+        pipeline_cache.NoteRegsSent(liverpool->pipe_dirty);
+        liverpool->pipe_dirty.Clear();
+        pipe_synced = false;
+    }
     const PreparedDraw* used_prepared = pipeline_cache.UsedPrepared();
     if (prepared) {
         draw_prep->Count(pipeline != nullptr &&
@@ -1950,7 +1996,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     RENDERER_TRACE;
     // bbport: like direct draws, handed to the recording thread after the pipeline selection
     // (else the GPU thread waited here for a whole frame of queued draws).
-    const bool pipelined = UseDrawPipe() && FilterDrawPasses() &&
+    const bool draw_pipe_used = UseDrawPipe();
+    const bool pipelined = draw_pipe_used && FilterDrawPasses() &&
                            !BbToggle::Disabled(BbToggle::PipelinedIndirectDraws);
     if (!pipelined) {
         DrainDrawPipe();
@@ -1965,6 +2012,12 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         .instance_sgpr_offset = instance_sgpr_offset,
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params, nullptr, true);
+    if (!draw_pipe_used) {
+        // As in Draw (BB_PIPELINE_MEMO): no PostDraw on this path.
+        pipeline_cache.NoteRegsSent(liverpool->pipe_dirty);
+        liverpool->pipe_dirty.Clear();
+        pipe_synced = false;
+    }
     if (!pipeline) {
         return;
     }
@@ -2207,10 +2260,15 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
 
     scheduler.EndRendering();
     mark();
-    pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
-                            {buffer_infos.data(), buffer_infos.size()});
-
-    const vk::Pipeline handle = pipeline->Handle();
+    vk::Pipeline handle = pipeline->Handle();
+    if (auto* v2 = PrepareV2Dispatch(pipeline)) {
+        v2->pipeline->BindResources(v2->writes, v2->push_data, v2->image_infos,
+                                    v2->buffer_infos);
+        handle = v2->pipeline->Handle();
+    } else {
+        pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
+                                {buffer_infos.data(), buffer_infos.size()});
+    }
     const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
     if (FrameCapture::Active()) {
         FrameCapture::Dispatch(cs.pgm_hash, dim_x, dim_y, dim_z);
@@ -2281,10 +2339,15 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
         }
         std::tie(args, args_offset) = indirect_guard->CheckArgs(*buffer, base);
     }
-    pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
-                            {buffer_infos.data(), buffer_infos.size()});
-
-    const vk::Pipeline handle = pipeline->Handle();
+    vk::Pipeline handle = pipeline->Handle();
+    if (auto* v2 = PrepareV2Dispatch(pipeline)) {
+        v2->pipeline->BindResources(v2->writes, v2->push_data, v2->image_infos,
+                                    v2->buffer_infos);
+        handle = v2->pipeline->Handle();
+    } else {
+        pipeline->BindResources(set_writes, push_data, {image_infos.data(), image_infos.size()},
+                                {buffer_infos.data(), buffer_infos.size()});
+    }
     const vk::Buffer raw_args = buffer->Handle();
     const u64 raw_offset = base;
     const auto& cs_crumb = pipeline->GetStage(Shader::SwStage::Compute);
@@ -2306,6 +2369,19 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
 
     ResetBindings(true);
     scheduler.KickRecording();
+}
+
+ShaderV2Compute::Bound* Rasterizer::PrepareV2Dispatch(const ComputePipeline* pipeline) {
+    if (!ShaderV2::ComputeOn(instance)) {
+        return nullptr;
+    }
+    if (!v2_compute) {
+        v2_compute = std::make_unique<ShaderV2Compute>(instance, scheduler,
+                                                       pipeline_cache.GetDescriptorHeap(),
+                                                       pipeline_cache.GetProfile());
+    }
+    return v2_compute->Prepare(*pipeline, CsRegs(), set_writes, push_data,
+                               buffer_cache.GetStreamBuffer());
 }
 
 u64 Rasterizer::Flush() {
@@ -2336,6 +2412,7 @@ void Rasterizer::OnSubmit() {
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
+    instance.SetCurrentFrameIndex(++vma_frame);
 }
 
 const PreparedStage* Rasterizer::FindPreparedStage(const Shader::Info& stage) const {
@@ -2584,9 +2661,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     set_writes.clear();
     buffer_infos.clear();
     image_infos.clear();
-    // bbport: G-buffer passes sample material textures for a scene rendered below the output
-    // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
-    // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
+    // bbport: G-buffer passes sample material textures with the temporal upscaler's negative
+    // bias, so it restores the detail of the output's mip level (FSR guides: log2(render /
+    // output) - 1; TemporalUpscaler::SceneMipBias). Shadows, post-processing and UI keep the
+    // guest's bias.
     sampler_lod_bias = 0.0f;
     pipeline_is_compute = pipeline->IsCompute();
     if (!pipeline->IsCompute() && !BbToggle::Disabled(BbToggle::SceneMipBias) &&
@@ -2956,7 +3034,7 @@ void Rasterizer::ResetBindings(bool is_compute) {
     }
     // bbport: what this draw read and wrote, for the copies hoisted in front of its pass.
     if (scheduler.HoistWindowOpen()) {
-        for (const auto [buffer, offset, size, is_written] : bound_buffers) {
+        for (const auto [buffer, offset, size, is_written, guest] : bound_buffers) {
             if (buffer) {
                 scheduler.NoteDrawBuffer(buffer, offset, size, is_written);
             } else {
@@ -2972,7 +3050,7 @@ void Rasterizer::ResetBindings(bool is_compute) {
     }
     hoist_notes.clear();
     draw_global_access = false;
-    for (const auto [buffer, offset, size, is_written] : bound_buffers) {
+    for (const auto [buffer, offset, size, is_written, guest] : bound_buffers) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
         const auto write_flag =
@@ -2980,6 +3058,13 @@ void Rasterizer::ResetBindings(bool is_compute) {
         if (!buffer) {
             // bbport BB_LAYER_MEMORY: a paged binding (any buffer of the game's memory).
             runtime.AccessGlobal(dst_stage, vk::AccessFlagBits2::eShaderRead | write_flag);
+            continue;
+        }
+        if (guest != 0) {
+            // Known by the game's address too: a paged read elsewhere needs no barrier for it
+            // (Runtime::PagedReadNeedsBarrier).
+            runtime.AccessGuestBuffer(buffer, offset, size, dst_stage,
+                                      vk::AccessFlagBits2::eShaderRead | write_flag, guest);
             continue;
         }
         runtime.AccessBuffer(buffer, offset, size, dst_stage,
@@ -3126,6 +3211,32 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline, bool dry_run) {
     return true;
 }
 
+namespace {
+/// BB_IMAGE_CLEAR_LOG=1: why a clear shader went to the game's shader instead of a Vulkan clear,
+/// once per reason and group count (upstream 0.8, #426). Reasons: 6 no cached image at the
+/// target (named separately, once per address), 7 the cached image's format is not the one the
+/// shader writes.
+bool ImageClearLog() {
+    static const bool log = [] {
+        const char* env = std::getenv("BB_IMAGE_CLEAR_LOG");
+        return env && *env && *env != '0';
+    }();
+    return log;
+}
+
+bool RejectClear(int reason, u32 dim_x) {
+    if (ImageClearLog()) {
+        static std::mutex mutex;
+        static std::set<std::pair<int, u32>> told;
+        std::scoped_lock lock{mutex};
+        if (told.emplace(reason, dim_x).second) {
+            std::printf("Image clear HLE: rejected at check %d (%u groups)\n", reason, dim_x);
+        }
+    }
+    return false;
+}
+} // namespace
+
 bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     if (!pipeline->IsCompute()) {
         return false;
@@ -3170,7 +3281,21 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
         one_layer = bool(image1_id);
     }
     if (!image1_id) {
-        return false;
+        // No image: the clear shader has nothing to replace and writes the game's memory in
+        // place (upstream 0.8, #426: an explicit limitation, the format guard below cannot fire
+        // here). BB_IMAGE_CLEAR_LOG=1 names the target once.
+        if (ImageClearLog()) {
+            static std::mutex mutex;
+            static std::set<std::pair<VAddr, u64>> told;
+            std::scoped_lock lock{mutex};
+            if (told.emplace(buf1.base_address, u64(buf1.GetSize())).second) {
+                std::printf("Image clear HLE: no image at %#llx+%llu (the shader writes the "
+                            "game's memory in place)\n",
+                            (unsigned long long)buf1.base_address,
+                            (unsigned long long)buf1.GetSize());
+            }
+        }
+        return RejectClear(6, cs_pgm.dim_x);
     }
 
     // Image clear must be valid
@@ -3178,6 +3303,25 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
     if ((!one_layer && image1.info.guest_size != buf1.GetSize()) ||
         image1.info.num_bits != buf1_bpp || image1.info.props.is_depth) {
         return false;
+    }
+
+    // Compute clear only on a matching format (upstream 0.8, from godlyfast/bloodborne_pc
+    // 006fa719 by Tim): vkCmdClearColorImage writes the color in the image's create format, and
+    // the cached image may have been created in another format of the same size (R32Sfloat where
+    // the game now writes R8G8B8A8Unorm: the SSR mask got the color as float bits and the blur
+    // chain smeared the world after a load). Only the format the shader writes is replaced; a
+    // mismatched or unmapped format runs the game's shader, which writes the game's memory, from
+    // which the texture cache refreshes the image. BB_CLEAR_ANY_FORMAT=1 restores the old path
+    // (upstream's experiment bit 262144 is AsyncFences in our BB_TOGGLE_FILE).
+    static const bool any_format = [] {
+        const char* env = std::getenv("BB_CLEAR_ANY_FORMAT");
+        return env && *env == '1';
+    }();
+    const vk::Format requested =
+        LiverpoolToVK::TrySurfaceFormat(buf1.GetDataFmt(), buf1.GetNumberFmt());
+    if (!any_format &&
+        (requested == vk::Format::eUndefined || requested != image1.info.pixel_format)) {
+        return RejectClear(7, cs_pgm.dim_x); // the shader runs, as with BB_HLE_OFF=4
     }
 
     // Perform image clear
@@ -3412,7 +3556,14 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                         vsharp.base_address,
                         memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize()));
                 }
-                needs_barrier = true;
+                // bbport (upstream 0.7 + 0.8, from bine): a paged read waits for a barrier only
+                // after a write that may be over its range (a page-table write, a write of
+                // unknown address, a binding's write there); a paged write always does.
+                // BB_PAGED_READ_RANGES=0 or experiment bit 64: always, as before.
+                needs_barrier |= desc.is_written ||
+                                 runtime.PagedReadNeedsBarrier(vsharp.base_address,
+                                                               vsharp.GetSize()) ||
+                                 BbToggle::Experiment(64);
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
                 if (size != vsharp.GetSize()) {
@@ -3447,12 +3598,35 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 buffer_infos.emplace_back(
                     buffer->Handle(), offset_aligned,
                     std::min<u64>(size + adjust, buffer->SizeBytes() - offset_aligned));
-                bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
+                bound_buffers.emplace_back(buffer, offset, size, desc.is_written,
+                                           vsharp.base_address);
                 if (desc.is_written) {
                     // Raw storage-buffer writes can also make an aliased cached image stale.
                     texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
                 }
-                needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+                const bool wait = runtime.IsBufferAccessed(buffer, offset, size, desc.is_written);
+                // BB_BARRIER_WHY=<shader hash> (diagnostics, upstream 0.8): the bindings that make
+                // that shader's draws wait, the first 40.
+                static const u64 barrier_why = [] {
+                    const char* env = std::getenv("BB_BARRIER_WHY");
+                    return env ? std::strtoull(env, nullptr, 16) : 0ull;
+                }();
+                if (barrier_why && stage.pgm_hash == barrier_why && wait && !needs_barrier) {
+                    static u32 told = 0;
+                    if (told++ < 40) {
+                        std::printf("Barrier why %016llx: binding %u %#llx+%llu %s: after a %s "
+                                    "(buffer %p+%llu)\n",
+                                    (unsigned long long)stage.pgm_hash, binding.buffer,
+                                    (unsigned long long)vsharp.base_address,
+                                    (unsigned long long)size,
+                                    desc.is_written ? "written" : "read",
+                                    runtime.IsBufferAccessed(buffer, offset, size, false)
+                                        ? "write"
+                                        : "read",
+                                    (const void*)buffer, (unsigned long long)offset);
+                    }
+                }
+                needs_barrier |= wait;
             }
         }
 

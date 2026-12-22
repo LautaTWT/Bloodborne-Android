@@ -4,6 +4,7 @@
 #include "bbport_toggles.h"
 #include <ranges>
 #include "common/assert.h"
+#include "video_core/buffer_cache/vram_pressure.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -130,8 +131,8 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     const VkImageCreateInfo image_ci_unsafe = static_cast<VkImageCreateInfo>(image_ci);
     VkImage unsafe_image{};
     VmaAllocationInfo alloc_info{};
-    VkResult result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image,
-                                     &allocation, &alloc_info);
+    VkResult result = VramPressure::CreateImage(allocator, image_ci_unsafe, alloc_ci,
+                                                &unsafe_image, &allocation, &alloc_info);
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};
@@ -180,8 +181,10 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
         .usage = usage_flags,
         .flags = flags,
     };
-    const auto image_format_properties =
-        instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+    // bbport: remembered per arguments (upstream 0.8, from bine; Instance::GetImageFormatProperties).
+    const auto image_format_properties = instance.GetImageFormatProperties(
+        format_info.format, format_info.type, format_info.tiling, format_info.usage,
+        format_info.flags);
     if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {
         LOG_ERROR(Render_Vulkan, "image format {} type {} is not supported (flags {}, usage {})",
                   vk::to_string(supported_format), vk::to_string(format_info.type),

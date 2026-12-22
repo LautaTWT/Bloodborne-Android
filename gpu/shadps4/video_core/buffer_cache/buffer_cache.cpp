@@ -23,6 +23,7 @@
 #include "core/emulator_settings.h"
 #include "core/memory.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/buffer_cache/vram_pressure.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/memory_tracker.h"
@@ -1355,6 +1356,12 @@ void PrintBufferStats() {
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
                                                         bool force_resident) {
+    // Buffer-cache guards (upstream 0.8, from SrShadowy/bloodborne_pc d390bb2 by SrShadowy): a
+    // zero-size binding would wrap device_addr + size - 1 and index the arena pages out of
+    // bounds. Nothing is read or written; the stream buffer is the harmless empty binding.
+    if (size == 0) {
+        return {&stream_buffer, 0};
+    }
     BB_SECTION(ObtainBuffer);
     // bbport BB_TEX_HOME: homed texture pages back before anything reads (or the GPU writes) them.
     BbTexHome::BeforeAccess(device_addr, size);
@@ -1408,6 +1415,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         const u64 first_block = device_addr >> block_shift;
         const u64 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
+        if (!arena) {
+            // GetArena refused the span (d390bb2): keep the draw alive through the stream
+            // buffer instead of dereferencing null.
+            return {&stream_buffer, 0};
+        }
         // GPU-written buffers: in place with write tracking (CPU reads of them stay coherent, as
         // before). Without it the GPU is a writer we hear of, like the loaders: VRAM wherever whole
         // blocks are known data, as a default heap. The CPU does not read what the GPU wrote there
@@ -1493,6 +1505,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
+    if (!arena) {
+        return {&stream_buffer, 0}; // d390bb2: no arena for an impossible span
+    }
     EnsureResident(arena, first_block, last_block);
     BB_SECTION(ObtainVram);
     if (!is_written) {
@@ -1568,6 +1583,9 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
+    if (!arena) {
+        return std::nullopt; // d390bb2: no arena for an impossible span
+    }
     EnsureResident(arena, first_block, last_block);
     if (!IsInPlace(device_addr, size)) {
         return std::nullopt;
@@ -1577,6 +1595,11 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::CommandWriteTarget(VAd
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
+    // d390bb2: a zero-size image binding would wrap the range and index the arena pages out of
+    // bounds; give it the empty stream binding.
+    if (size == 0) {
+        return {&stream_buffer, 0};
+    }
     BbTexHome::BeforeAccess(device_addr, size); // bbport BB_TEX_HOME
     // bbport BB_GUEST_IN_PLACE: texture data is read by the GPU from the game's memory itself:
     // through the arena where it is bound in place, else (BB_CHUNK_TEXTURES) from its guest
@@ -1600,6 +1623,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
         }
         if (IsInPlace(device_addr, size)) {
             const auto* arena = GetArena(first_block, last_block);
+            if (!arena) {
+                return {&stream_buffer, 0}; // d390bb2: no arena for an impossible span
+            }
             TraceBinding(device_addr, size, false, 5);
             return {arena, arena->Offset(device_addr)};
         }
@@ -1627,8 +1653,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
             resident_ranges.ForEachGap(first_block, last_block + 1,
                                        [&](u64, u64) { resident = false; });
         }
-        if (resident) {
-            const auto* arena = GetArena(first_block, last_block);
+        if (const auto* arena = resident ? GetArena(first_block, last_block) : nullptr) {
             EnsureResident(arena, first_block, last_block);
             SynchronizeMemory(arena, device_addr, size, false, false);
             TraceBinding(device_addr, size, false, 8);
@@ -1726,10 +1751,24 @@ void BufferCache::SynchronizeDmaBuffers() {
 }
 
 const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
+    // Buffer-cache guards (upstream 0.8, from SrShadowy/bloodborne_pc d390bb2 by SrShadowy): a
+    // malformed binding (a wrapped range, an address past the table, a span over more than two
+    // arena pages) must not index address_space out of bounds or stop the game: logged
+    // (rate-limited) and refused; the binding callers take the stream-buffer fallback.
+    if (first_block > last_block) {
+        return nullptr;
+    }
     const u64 first_page = first_block >> blocks_per_arena_page_shift;
     const u64 last_page = last_block >> blocks_per_arena_page_shift;
-    ASSERT_MSG(last_page - first_page <= 1,
-               "Buffer request cannot span more than two VA arena pages");
+    if (last_page >= num_arena_pages || last_page - first_page > 1) {
+        static std::atomic<u64> reported{0};
+        const u64 n = reported.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || n % 1024 == 0) {
+            LOG_ERROR(Render, "GetArena: pages {}..{} ({} in the table), binding skipped",
+                      first_page, last_page, num_arena_pages);
+        }
+        return nullptr;
+    }
 
     const auto* first_arena = address_space[first_page];
     const auto* last_arena = address_space[last_page];
@@ -1880,6 +1919,9 @@ void BufferCache::MigrateBackedArenas(const Buffer* merged, u64 base_block, u64 
 
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block,
                                  bool in_place) {
+    if (!arena) {
+        return; // d390bb2: GetArena refused the range; the binding takes the fallback
+    }
     BB_SECTION(EnsureResident);
     NoteUse(first_block << block_shift, (last_block - first_block + 1) << block_shift);
     if (maintained_epoch != packet_epoch) {
@@ -2106,7 +2148,7 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
             memory = allocate(size);
         }
         if (!memory) {
-            TextureCache::NoteVramShort();
+            VramPressure::NoteOutOfMemory();
             static std::atomic<u32> told{0};
             if (told.fetch_add(1, std::memory_order_relaxed) < 8) {
                 std::printf("Guest memory: VRAM is full (%llu MiB wanted): textures go sooner\n",
@@ -2139,8 +2181,7 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
             // collector evicted are destroyed only once the GPU is past them (deferred deletion),
             // so their memory was still taken. Wait for the submitted work (not the one being
             // recorded), run those deletions, try again before giving up.
-            scheduler.WaitSubmittedWork();
-            scheduler.PopPendingOperations();
+            scheduler.ReclaimFinished();
             memory = allocate(size);
             if (!memory) {
                 memory = other_types();
@@ -2161,7 +2202,9 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     const u64 offset = residency_used;
     residency_used += bytes;
     residency_chunks[static_cast<VkDeviceMemory>(residency_memory)].used += bytes;
-    if (!spare_residency.valid() && residency_used * 2 >= residency_size) {
+    // bbport: nothing taken ahead of need while memory is short.
+    if (!spare_residency.valid() && residency_used * 2 >= residency_size &&
+        !VramPressure::RecentlyExhausted()) {
         spare_residency = std::async(std::launch::async, allocate, ResidencyBlock);
     }
     NoteResidencyUnused();

@@ -21,6 +21,7 @@
 #include "shader_recompiler/specialization.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_pipeline_select_memo.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 
 template <>
@@ -124,6 +125,7 @@ struct PreparedDraw;
 
 class PipelineCompiler;
 class DriverCacheSaver;
+class GplPrecompile;
 
 class PipelineCache {
 public:
@@ -158,6 +160,12 @@ public:
 
     const ComputePipeline* GetComputePipeline();
 
+    /// bbport BB_PIPELINE_MEMO: register blocks a packet carried to the recording thread (before
+    /// it clears them): what the remembered selection compares (vk_pipeline_select_memo.h).
+    void NoteRegsSent(const AmdGpu::RegDirty& dirty);
+    /// The recording thread's registers were resynchronized: every register counts as changed.
+    void ForgetSelection();
+
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
                               std::optional<Shader::Gcn::FetchShaderData>, u64>;
     Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,
@@ -168,6 +176,11 @@ public:
 
     static std::string GetShaderName(Shader::HwStage stage, u64 hash,
                                      std::optional<size_t> perm = {});
+
+    /// bbport: for the pipelines the rasterizer builds itself (vk_shader_v2_compute.h).
+    DescriptorHeap& GetDescriptorHeap() {
+        return desc_heap;
+    }
 
     auto& GetProfile() const {
         return profile;
@@ -191,6 +204,44 @@ private:
     bool RefreshGraphicsKey(PipelineSelection& sel);
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
+    /// The key's color targets from the registers (what the fragment stage's runtime info
+    /// takes); returns how many are bound.
+    static u32 FillColorTargets(const AmdGpu::Regs& regs, GraphicsPipelineKey& key);
+    /// Whether a G-buffer draw with these registers may write motion vectors, and whether its
+    /// vertex stage `vs` (user data current) has a bone palette (RefreshGraphicsKey).
+    static bool MotionPossible(const AmdGpu::Regs& regs, u32 num_bound);
+    static bool MotionWanted(const Shader::Info* vs);
+
+    /// bbport BB_PIPELINE_MEMO (upstream 0.8, from bine): direct draws' selections by the key of
+    /// their registers, reused while their programs and specializations still hold
+    /// (vk_pipeline_select_memo.cpp).
+    struct RememberedSelection {
+        struct Stage {
+            Program* program;
+            size_t perm;
+            u64 hash;
+            Shader::HwStage hw;
+            Shader::SwStage sw;
+        };
+        RegsState::Key key{};
+        GraphicsPipeline* pipeline = nullptr; ///< null: an empty slot
+        u64 epoch = 0;                        ///< pipelines_epoch when it was remembered
+        boost::container::static_vector<Stage, 2> stages;
+        bool motion = false;
+    };
+    static constexpr size_t RememberedSlots = 4096;
+    void InitRememberedSelection();
+    const GraphicsPipeline* TryRememberedSelection();
+    void RememberSelection(GraphicsPipeline* pipeline);
+    /// A graphics pipeline was replaced or dropped: no remembered selection holds any more.
+    void ForgetRemembered();
+    void PrintRememberedStats();
+    std::unique_ptr<RememberedSelection[]> remembered;
+    std::unique_ptr<RegsState> select_regs;
+    RegsState::Key select_key{}; ///< the key of the draw being selected
+    u64 pipelines_epoch = 1;
+    u64 remembered_hits = 0, remembered_misses = 0, remembered_mismatches = 0;
+    std::array<u64, 11> remembered_why{}; ///< statistics: misses and refusals by reason
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
@@ -199,6 +250,10 @@ private:
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
                                    Shader::Backend::Bindings& binding);
+    /// bbport BB_SHADER_V2=shadow (vk_shader_v2_shadow.h): the compiled program through
+    /// translator v2; the result is dropped.
+    void TryShaderV2Shadow(const Shader::Info& info, const Shader::RuntimeInfo& runtime_info,
+                           std::span<const u32> code);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
 
@@ -287,6 +342,9 @@ private:
     void ResolveLinked(const GraphicsPipelineKey& key, std::unique_ptr<GraphicsPipeline>& slot);
     void QueueLibraries();
     std::unique_ptr<GplLibraries> gpl; ///< before the compiler: its jobs use it
+    /// bbport BB_SHADER_PRECOMPILE=1 (vk_gpl_precompile.h): the libraries of stored pipelines.
+    std::unique_ptr<GplPrecompile> gpl_precompile; ///< before the compiler: its jobs use it
+    void StartGplPrecompile();
     tsl::robin_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>> optimizing;
     /// Replaced fast-linked pipelines, kept until no recorded draw can still use them.
     std::deque<std::pair<u32, std::unique_ptr<GraphicsPipeline>>> retired;

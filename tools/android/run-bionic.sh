@@ -164,9 +164,11 @@ flow=$(setting lsfg_flow_scale)
 case $flow in 0.25|0.[3-9]|0.[3-9]0|0.[3-9]5|1.00|1.0|1) ;; *) flow=0.75 ;; esac
 performance=1; [ "$(setting lsfg_performance)" = 0 ] && performance=0
 fp16=1; [ "$(setting lsfg_fp16)" = 0 ] && fp16=0
-# lsfg_model: lsfg (Lossless Scaling, the default) or mako (Bloodframe 2.0's experimental MAKO-FG backend,
-# no Lossless.dll: the model files the app downloads into bbport/mako-fg, MakoModel.java).
-lsfg_model=lsfg; [ "$(setting lsfg_model)" = mako ] && lsfg_model=mako
+# lsfg_model: lsfg (Lossless Scaling's LSFG 3.1, the default), lsfg4 (its experimental LSFG 4.0: the Lossless.dll
+# of Lossless Scaling 3.3 or newer, else libbbgpu runs 3.1; performance mode does not apply) or mako (Bloodframe
+# 2.0's experimental MAKO-FG backend, no Lossless.dll: the model files the app downloads into bbport/mako-fg,
+# MakoModel.java).
+case $(setting lsfg_model) in mako) lsfg_model=mako ;; lsfg4) lsfg_model=lsfg4 ;; *) lsfg_model=lsfg ;; esac
 unset BB_LSFG_MODEL
 export BB_LSFG_STATE_FILE="$base/lsfg.state"
 printf 'multiplier=%s\nflow=%s\nperformance=%s\nfp16=%s\nmodel=%s\n' "$lsfg_requested" "$flow" "$performance" "$fp16" \
@@ -191,7 +193,12 @@ elif [ -n "$lsfg" ]; then
         lsfg=
     else
         unset BB_FRAME_GEN
-        echo "Lossless Scaling frame generation (Bloodframe): x$lsfg, flow scale $flow, performance mode $performance, half precision $fp16, $lsfg_dll (live: $BB_LSFG_STATE_FILE)"
+        if [ "$lsfg_model" = lsfg4 ]; then
+            lsfg_name="LSFG 4.0, experimental"; lsfg_mode=
+        else
+            lsfg_name="LSFG 3.1"; lsfg_mode=", performance mode $performance"
+        fi
+        echo "Lossless Scaling frame generation (Bloodframe, $lsfg_name): x$lsfg, flow scale $flow$lsfg_mode, half precision $fp16, $lsfg_dll (live: $BB_LSFG_STATE_FILE)"
     fi
 else
     echo "Lossless Scaling frame generation: off at start (the app's Frame generation menu turns it on while you play)"
@@ -246,6 +253,9 @@ export BB_COPY_GPU_BUFFERS=1 BB_GPU_WRITE_TWINS=1 BB_GPU_WRITE_TWINS_MAX=65536
 # libbbgpu then follows the free memory and swap while the game runs: it lowers the budget when the
 # system runs short, and raises it back (never above this start) when it recovers (BB_GC_ADAPT=0:
 # keep it fixed). Idle copies of game memory go after 20 s instead of 60 s.
+# A refused GPU allocation does not stop the game at once: what was evicted is freed and it is tried
+# again, then in other memory types (BB_VRAM_FALLBACK=0: stops as before; BB_VRAM_ALLOC_LIMIT_MB=N,
+# tests: pretend the device memory is full past N MiB).
 meminfo_mb() {
     kb=$(sed -n "s/^$1: *\([0-9][0-9]*\) kB.*/\1/p" /proc/meminfo 2>/dev/null | tail -n 1)
     case $kb in ''|*[!0-9]*) echo 0 ;; *) echo $((kb / 1024)) ;; esac
@@ -269,7 +279,7 @@ export BB_VRAM_IDLE_SECONDS=${BB_VRAM_IDLE_SECONDS:-20}
 # GPU clock floor (gpu/shim/bbport_gpu_floor.h): on Qualcomm's driver libbbgpu sets it itself, follows
 # the temperature, and BB_GPU_FLOOR=0 turns it off. Turnip has no such extension: BB_GPU_FLOOR set here
 # (100: max, 1-99: percent) becomes TU_KGSL_PWR_CONSTRAINT, which only a Turnip built with
-# mesa-patches/0006 reads (not the bundled V39), and which stays for the session (no thermal gate).
+# mesa-patches/0006 reads (not the bundled V41), and which stays for the session (no thermal gate).
 case "${BB_GPU_FLOOR:-}" in
     ''|0) ;;
     100) export TU_KGSL_PWR_CONSTRAINT=${TU_KGSL_PWR_CONSTRAINT:-max} ;;
@@ -520,7 +530,7 @@ if [ "${1:-game}" = game ]; then
 fi
 
 # The game's code runs as ahead-of-time recompiled native code and nothing else (docs/STATIC_RECOMPILE_PLAN.md): the Bloodborne Android
-# Rebuild Tool's libbbaot.so (built by the app on the phone, or on a PC), copied to aot/libbbaot.so in the runtime's directory (bbport/aot, or bbport/bionic/aot) by the app (NativeCpu.java).
+# Rebuild Tool's libbbaot.so (built by the app on the phone), copied to aot/libbbaot.so in the runtime's directory (bbport/aot, or bbport/bionic/aot) by the app (NativeCpu.java).
 # BB_AOT=<path> by hand wins (bionic-local.sh, environment). Without the library the game cannot start: the app shows how to get it, and this script
 # stops here with the same message. A native-code miss is written to logs/aot-misses.log and stops the game (BB_AOT_STATS=1: counters).
 if [ "${BB_AOT:-0}" = 0 ]; then
@@ -530,7 +540,7 @@ if [ "${BB_AOT:-0}" = 0 ]; then
     done
 fi
 if [ -z "${BB_AOT:-}" ]; then
-    echo "STOP: AOT: libbbaot.so is missing: this version of the app runs Bloodborne as native code, which is built once from your own game files, on the phone (the app offers it) or on a PC with the Bloodborne Android Rebuild Tool (https://github.com/ducvd89/Bloodborne-android-rebuild-tool)"
+    echo "STOP: AOT: libbbaot.so is missing: this version of the app runs Bloodborne as native code, which is built once from your own game files, on this phone (the app offers it: Menu > Native CPU)"
     exit 3
 fi
 export BB_AOT; echo "AOT: $BB_AOT"

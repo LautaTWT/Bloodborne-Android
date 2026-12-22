@@ -9,8 +9,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
-/** The Rebuild Tool's files the APK carries (assets/recomp/: bundle/, variants/ and VERSION, from the tool's Android package; the program
- *  itself is lib/arm64-v8a/libbbrecomp.so). The tool reads them as plain files, so they are copied out of the APK once into
+/** The Rebuild Tool's files the APK carries (assets/recomp/: bundle/ and VERSION from the tool's Android package, variants/ from
+ *  tools/recomp/variants; the program itself is lib/arm64-v8a/libbbrecomp.so). The tool reads them as plain files, so they are copied out of the APK once into
  *  files/bbport/recomp/<tool version>/ (again when the APK carries another build of the tool). */
 final class RecompAssets {
     private RecompAssets() {}
@@ -39,7 +39,7 @@ final class RecompAssets {
             return t.matches("[0-9A-Fa-f]+") ? t.toLowerCase(java.util.Locale.ROOT) : null;
         } catch (IOException e) { return null; }
     }
-    /** The optional shard manifest the APK carries (recomp/manifest/*.json, made on a PC), copied out next to bundle/: its path, or null. */
+    /** The optional shard manifest the APK carries (recomp/manifest/*.json, made with the APK), copied out next to bundle/: its path, or null. */
     static File manifest(File recompRoot) {
         File[] f = new File(recompRoot, "manifest").listFiles((d, n) -> n.endsWith(".json"));
         if (f == null || f.length == 0) return null;
@@ -59,7 +59,9 @@ final class RecompAssets {
         if (version == null) throw new IOException("This APK has no Rebuild Tool files (assets/recomp).");
         File root = new File(new File(base, "recomp"), version), marker = new File(root, ".installed");
         AssetManager am = c.getAssets();
-        if (marker.isFile() && text.equals(SafeWrite.readText(marker)) && complete(am, root)) return root;
+        // The catalog hash too: a package with other catalogs may have the same VERSION and file sizes, and a build from the old ones would
+        // stay blocked (NativeCpu.ACCEPTED_CATALOGS).
+        if (marker.isFile() && text.equals(SafeWrite.readText(marker)) && complete(am, root) && sameCatalog(c, root)) return root;
         FsUtil.deleteTree(root);
         for (String dir : new String[]{"bundle", "variants"}) {
             String[] names = am.list(ASSET + "/" + dir);
@@ -76,6 +78,15 @@ final class RecompAssets {
         }
         SafeWrite.write(marker, text);
         return root;
+    }
+
+    private static boolean sameCatalog(Context c, File root) {
+        String bundled = catalogHash(c);
+        if (bundled == null) return true;
+        try {
+            String copied = SafeWrite.readText(new File(root, "variants/CATALOG_HASH"));
+            return copied != null && copied.trim().equalsIgnoreCase(bundled);
+        } catch (IOException e) { return false; }
     }
 
     private static boolean complete(AssetManager am, File root) {

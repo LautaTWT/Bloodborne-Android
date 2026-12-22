@@ -9,6 +9,7 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
+#include "video_core/buffer_cache/vram_pressure.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -235,8 +236,9 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     VkImage unsafe_image{};
     VkImageCreateInfo unsafe_image_info = static_cast<VkImageCreateInfo>(image_info);
 
-    VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
-                                     &unsafe_image, &frame->allocation, nullptr);
+    VkResult result = VideoCore::VramPressure::CreateImage(
+        instance.GetAllocator(), unsafe_image_info, alloc_info, &unsafe_image, &frame->allocation,
+        nullptr);
     if (result != VK_SUCCESS) [[unlikely]] {
         LOG_CRITICAL(Render_Vulkan, "Failed allocating texture with error {}",
                      vk::to_string(vk::Result{result}));
@@ -340,6 +342,48 @@ static vk::Format GetFrameViewFormat(const Libraries::VideoOut::PixelFormat form
     return {};
 }
 
+/// bbport: the same format with red and blue exchanged, eUndefined for any other format.
+static vk::Format RedBlueExchanged(vk::Format format) {
+    switch (format) {
+    case vk::Format::eR8G8B8A8Unorm:
+        return vk::Format::eB8G8R8A8Unorm;
+    case vk::Format::eB8G8R8A8Unorm:
+        return vk::Format::eR8G8B8A8Unorm;
+    case vk::Format::eR8G8B8A8Srgb:
+        return vk::Format::eB8G8R8A8Srgb;
+    case vk::Format::eB8G8R8A8Srgb:
+        return vk::Format::eR8G8B8A8Srgb;
+    case vk::Format::eA2R10G10B10UnormPack32:
+        return vk::Format::eA2B10G10R10UnormPack32;
+    case vk::Format::eA2B10G10R10UnormPack32:
+        return vk::Format::eA2R10G10B10UnormPack32;
+    default:
+        return vk::Format::eUndefined;
+    }
+}
+
+/// bbport: whether red is in the low bits.
+static bool IsRedFirst(vk::Format format) {
+    return format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eR8G8B8A8Srgb ||
+           format == vk::Format::eA2B10G10R10UnormPack32;
+}
+
+/// bbport: the game renders its display buffer in one channel order and shows it in the other, and
+/// the view did that exchange by its format. StevenMXZ's Turnip V41 keeps mutable images tiled, where
+/// Adreno ignores a format's channel order: such a view reads red as blue (issue #259). So the view
+/// takes the image's own order and the exchange is a swizzle; the same colours on every driver.
+static void KeepChannelOrder(vk::Format image_format, VideoCore::ImageViewInfo& info) {
+    const vk::Format exchanged = RedBlueExchanged(info.format);
+    if (exchanged == vk::Format::eUndefined ||
+        RedBlueExchanged(image_format) == vk::Format::eUndefined ||
+        IsRedFirst(image_format) == IsRedFirst(info.format)) {
+        return;
+    }
+    info.format = exchanged;
+    info.mapping.r = vk::ComponentSwizzle::eB;
+    info.mapping.b = vk::ComponentSwizzle::eR;
+}
+
 Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
                                VAddr cpu_address) {
     BbTimeline::Note(BbTimeline::PipeTask, 4, draw_scheduler.CurrentTick());
@@ -381,12 +425,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     vk::Extent2D image_size{};
     if (upscaled) {
         const auto device = instance.GetDevice();
+        VideoCore::ImageViewInfo shown = view_info;
+        KeepChannelOrder(display.format, shown);
         image_view = Check(device.createImageView({
             .image = display.image,
             .viewType = vk::ImageViewType::e2D,
-            .format = view_info.format,
-            .components = {vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
-                           vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eOne},
+            .format = shown.format,
+            .components = shown.mapping,
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         }));
         draw_scheduler.DeferOperation([device, image_view] { device.destroyImageView(image_view); });
@@ -406,7 +451,9 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         });
     } else {
         auto& image = texture_cache.GetImage(image_id);
-        image_view = *image.FindView(view_info).image_view;
+        VideoCore::ImageViewInfo shown = view_info;
+        KeepChannelOrder(image.info.pixel_format, shown);
+        image_view = *image.FindView(shown).image_view;
         image_size = vk::Extent2D{image.info.size.width, image.info.size.height};
         // bbport: BB_PRESENT_DUMP_TRIGGER for the game's own display buffer too.
         if (auto& upscaler = rasterizer->GetUpscaler(); upscaler.PresentDumpDue()) {
@@ -995,7 +1042,7 @@ void Presenter::ApplyLsfgState(const BbLsfgState::State& next) {
     if (lsfg) {
         std::printf("LSFG: now x%u, flow %.2f, performance %d, fp16 %d, model %s\n", next.multiplier,
                     static_cast<double>(next.flow), next.performance ? 1 : 0, next.fp16 ? 1 : 0,
-                    BbLsfgState::ModelName(next.model));
+                    BbLsfgState::ModelName(lsfg->RunningModel()));
     } else {
         std::printf("LSFG: off\n");
     }

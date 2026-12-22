@@ -928,8 +928,16 @@ void Instance::CreateAllocator() {
         const char* env = std::getenv("BB_VMA_BLOCK_MB");
         return VkDeviceSize(env ? std::max(1ul, std::strtoul(env, nullptr, 10)) : 64ul) << 20;
     }();
+    // bbport (upstream 0.8): the driver's own heap budget (VK_EXT_memory_budget, enabled with the
+    // device) instead of VMA's 80 % estimate. Only allocations with WITHIN_BUDGET are refused by
+    // it, and those are retried without it (vram_pressure.h).
+    const bool driver_budget =
+        supports_memory_budget &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties2 != nullptr;
     const VmaAllocatorCreateInfo allocator_info = {
-        .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+        .flags = static_cast<VmaAllocatorCreateFlags>(
+            VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT |
+            (driver_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0)),
         .physicalDevice = physical_device,
         .device = *device,
         .preferredLargeHeapBlockSize = block_size,
@@ -945,6 +953,14 @@ void Instance::CreateAllocator() {
         UNREACHABLE_MSG("Failed to initialize VMA with error {}",
                         vk::to_string(vk::Result{result}));
     }
+    std::printf("GPU: allocation budget %s\n",
+                driver_budget ? "from the driver (VK_EXT_memory_budget)"
+                              : "estimated (80 % of each heap)");
+}
+
+void Instance::SetCurrentFrameIndex(u32 frame_index) const {
+    // VMA asks the driver for the budget here (with VK_EXT_memory_budget).
+    vmaSetCurrentFrameIndex(allocator, frame_index);
 }
 
 void Instance::CollectDeviceParameters() {
@@ -1026,6 +1042,35 @@ void Instance::CollectPhysicalMemoryInfo() {
     const s64 available_memory = static_cast<s64>(total_memory_budget - device_initial_usage);
     total_memory_budget =
         static_cast<u64>(std::max<s64>(available_memory - 8_GB, static_cast<s64>(local_memory)));
+}
+
+vk::ResultValue<vk::ImageFormatProperties2> Instance::GetImageFormatProperties(
+    vk::Format format, vk::ImageType type, vk::ImageTiling tiling, vk::ImageUsageFlags usage,
+    vk::ImageCreateFlags flags) const {
+    const ImageFormatKey key{format, type, tiling, usage, flags};
+    {
+        std::scoped_lock lock{image_format_mutex};
+        if (const auto it = image_format_cache.find(key); it != image_format_cache.end()) {
+            vk::ImageFormatProperties2 properties{};
+            properties.imageFormatProperties = it->second.properties;
+            return {it->second.result, properties};
+        }
+    }
+    auto answer = physical_device.getImageFormatProperties2(vk::PhysicalDeviceImageFormatInfo2{
+        .format = format,
+        .type = type,
+        .tiling = tiling,
+        .usage = usage,
+        .flags = flags,
+    });
+    // A refusal is as stable as the answer; running out of memory or a lost device is not.
+    if (answer.result == vk::Result::eSuccess ||
+        answer.result == vk::Result::eErrorFormatNotSupported) {
+        std::scoped_lock lock{image_format_mutex};
+        image_format_cache.try_emplace(
+            key, ImageFormatValue{answer.result, answer.value.imageFormatProperties});
+    }
+    return answer;
 }
 
 void Instance::CollectImageFormatInfo() {

@@ -16,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 #include <tsl/robin_set.h>
 #include <unistd.h>
@@ -40,6 +41,10 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/vk_gpl_precompile.h"
+#include "video_core/renderer_vulkan/vk_shader_v2.h"
+#include "video_core/renderer_vulkan/vk_shader_v2_shadow.h"
+#include "video_core/renderer_vulkan/vk_shader_v2_state.h"
 #include "bbport_display.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
@@ -494,10 +499,53 @@ DriverCacheHeader HeaderFor(const Instance& instance, std::span<const u8> data) 
 
 bool DriverCacheEnabled() {
     static const bool enabled = [] {
-        const char* env = std::getenv("BB_DRIVER_PIPELINE_CACHE");
-        return !(env && env[0] == '0');
+        // BB_DRIVER_PCACHE=0 is upstream's name for the same switch.
+        for (const char* name : {"BB_DRIVER_PIPELINE_CACHE", "BB_DRIVER_PCACHE"}) {
+            if (const char* env = std::getenv(name); env && env[0] == '0') {
+                return false;
+            }
+        }
+        return true;
     }();
     return enabled;
+}
+
+/// bbport (upstream 0.8, from bine): BB_DRIVER_PIPELINE_CACHE_MAX_MB (512; 0 = no limit) bounds
+/// the driver's data loaded and saved: a runaway file is not read into memory at every start.
+u64 DriverCacheMaxBytes() {
+    static const u64 max_bytes = [] {
+        long long mb = 512;
+        const char* env = std::getenv("BB_DRIVER_PIPELINE_CACHE_MAX_MB");
+        if (!env) {
+            env = std::getenv("BB_DRIVER_PCACHE_MAX_MB");
+        }
+        if (env && *env) {
+            char* end = nullptr;
+            const long long parsed = std::strtoll(env, &end, 10);
+            if (end != env && *end == '\0' && parsed >= 0 && parsed <= (1ll << 20)) {
+                mb = parsed;
+            }
+        }
+        return mb == 0 ? u64{0} : u64(mb) << 20;
+    }();
+    return max_bytes;
+}
+
+/// Whether vkGetPipelineCacheData's bytes begin with this device's Vulkan pipeline cache header
+/// (VkPipelineCacheHeaderVersionOne: size, version, vendor, device, UUID). Upstream 0.8 checks the
+/// snapshot before writing it: a torn or foreign one is not saved.
+bool DriverDataMatches(const Instance& instance, std::span<const u8> data) {
+    constexpr size_t HeaderSize = 16 + VK_UUID_SIZE;
+    if (data.size() < HeaderSize) {
+        return false;
+    }
+    u32 fields[4];
+    std::memcpy(fields, data.data(), sizeof(fields));
+    const auto& props = instance.GetPhysicalDevice().getProperties();
+    return fields[0] >= HeaderSize && fields[0] <= data.size() &&
+           fields[1] == u32(VK_PIPELINE_CACHE_HEADER_VERSION_ONE) && fields[2] == props.vendorID &&
+           fields[3] == props.deviceID &&
+           std::memcmp(data.data() + 16, props.pipelineCacheUUID.data(), VK_UUID_SIZE) == 0;
 }
 
 /// The data of the driver's pipeline cache file when it fits this driver, else nothing.
@@ -528,6 +576,8 @@ std::vector<u8> LoadDriverCache(const Instance& instance) {
             refused = "another GPU or driver";
         } else if (header.size != data.size() || header.hash != expected.hash) {
             refused = "damaged";
+        } else if (DriverCacheMaxBytes() != 0 && data.size() > DriverCacheMaxBytes()) {
+            refused = "over BB_DRIVER_PIPELINE_CACHE_MAX_MB";
         }
     }
     if (refused) {
@@ -602,12 +652,28 @@ private:
         if (DriverCacheEnabled()) {
             BbFpEnv::HostFpEnv fp_env;
             auto [result, data] = instance.GetDevice().getPipelineCacheData(cache);
-            if (result == vk::Result::eSuccess && !data.empty()) {
+            // bbport (upstream 0.8): not a torn or foreign snapshot, not over the limit, and not
+            // the same bytes again (a session whose compiles all hit the cache adds nothing).
+            const u64 max_bytes = DriverCacheMaxBytes();
+            if (result != vk::Result::eSuccess || data.empty()) {
+                // nothing to save
+            } else if (!DriverDataMatches(instance, data)) {
+                std::printf("GPU: the driver's pipeline cache data has no usable header; not "
+                            "saved\n");
+            } else if (max_bytes != 0 && data.size() > max_bytes) {
+                if (!std::exchange(oversize_reported, true)) {
+                    std::printf("GPU: driver pipeline cache %zu MiB is over "
+                                "BB_DRIVER_PIPELINE_CACHE_MAX_MB; not saved\n",
+                                data.size() >> 20);
+                }
+            } else if (const u64 hash = XXH3_64bits(data.data(), data.size());
+                       hash != last_driver_hash) {
                 const auto header = HeaderFor(instance, data);
                 if (WriteFileAtomically(CacheFile("-driver.vkpc"),
                                         {reinterpret_cast<const u8*>(&header), sizeof(header)},
                                         data)) {
                     driver_bytes = data.size();
+                    last_driver_hash = hash;
                 }
             }
         }
@@ -634,6 +700,8 @@ private:
     std::vector<u64> pending_recent;
     bool requested = false;
     bool stop = false;
+    u64 last_driver_hash = 0;       ///< of the data last written (saver thread)
+    bool oversize_reported = false; ///< saver thread
     std::thread thread; ///< last: started once the rest is set up
 };
 
@@ -756,6 +824,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
     sel.regs = &liverpool->regs;
+    InitRememberedSelection(); // BB_PIPELINE_MEMO
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
@@ -873,6 +942,12 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     if (gpl->Enabled()) {
         std::printf("GPU: pipeline libraries on (BB_GPL): new pipelines link from parts of earlier ones\n");
     }
+    gpl_precompile = std::make_unique<GplPrecompile>(GplPrecompileConfig::FromEnv());
+    if (gpl_precompile->Config().enabled && !gpl->Enabled()) {
+        std::printf("GPU: shader precompilation (BB_SHADER_PRECOMPILE) off: it needs pipeline "
+                    "libraries (BB_GPL=1 on a driver that has them)\n");
+        gpl_precompile = std::make_unique<GplPrecompile>(GplPrecompileConfig{});
+    }
 
     // bbport: the driver's pipeline cache is made first, with what the last session saved, so the
     // preloads below (WarmUp) and every later compile find the driver's work in it. Upstream made
@@ -904,6 +979,9 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 PipelineCache::~PipelineCache() {
     // bbport: the compilers stop first (each finishes the pipeline it is on); then what was made
     // since the last save is saved (the saver handles a waiting request before it stops).
+    if (gpl_precompile) {
+        gpl_precompile->Stop(); // its next job is not queued again
+    }
     compiler.reset();
     if (driver_cache_saver &&
         (save_scheduled || compiled_since_save.load(std::memory_order_relaxed) > 0)) {
@@ -1050,7 +1128,8 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         }
     }
     auto it = graphics_pipelines.find(prepared.key);
-    if (it == graphics_pipelines.end() || !it->second) {
+    // 332a775: a pipeline the driver rejected has no handle; the draw is skipped.
+    if (it == graphics_pipelines.end() || !it->second || !it->second->Handle()) {
         return nullptr;
     }
     if (it->second->bb_fast_linked) {
@@ -1112,15 +1191,41 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return pipeline;
         }
     }
+    // bbport BB_PIPELINE_MEMO (upstream 0.8, from bine): the previous selection for these
+    // registers while it holds (vk_pipeline_select_memo.cpp); =2 makes the full one too and
+    // compares. Without dynamic vertex input the key is specialized on the vertex attributes'
+    // formats read through user data (the specialization check does not compare them), so there
+    // the full selection is used; indirect draws take it too (their parameters are in the key).
+    const bool remember = select_regs && !indirect && instance.IsVertexInputDynamicState();
     sel.draw_indirect_params = params;
+    const GraphicsPipeline* fast = remember ? TryRememberedSelection() : nullptr;
+    if (fast && RegsState::Mode() != 2) {
+        return fast;
+    }
     if (!RefreshGraphicsKey(sel)) {
+        if (fast && remembered_mismatches++ < 16) {
+            std::printf("Pipeline selection check: remembered %p, the full selection none\n",
+                        (const void*)fast);
+        }
         return nullptr;
     }
     if (auto found = graphics_pipelines.find(sel.graphics_key); found != graphics_pipelines.end()) {
+        // A pipeline the driver rejected has no handle: the draw is skipped. It stays in the
+        // map, so the key is not compiled again (upstream 0.8, 332a775 by Pablo Souza).
+        if (!found->second->Handle()) {
+            return nullptr;
+        }
         if (found->second->bb_fast_linked) {
             ResolveLinked(sel.graphics_key, found.value());
         }
         found->second->bb_used = true;
+        if (fast && fast != found->second.get() && remembered_mismatches++ < 16) {
+            std::printf("Pipeline selection check: remembered %p, full selection %p\n",
+                        (const void*)fast, (const void*)found->second.get());
+        }
+        if (remember) {
+            RememberSelection(found->second.get());
+        }
         return found->second.get();
     }
     // bbport BB_ASYNC_PIPELINES: being compiled on a worker, or to be; or a background preload.
@@ -1151,6 +1256,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         pending_graphics.erase(sel.graphics_key);
         if (const auto* pipeline = FinishPipeline(sel.graphics_key, *job)) {
             return pipeline;
+        }
+        if (graphics_pipelines.contains(sel.graphics_key)) {
+            return nullptr; // rejected by the driver (332a775): kept without a handle, skipped
         }
         // A preload the driver rejected: compiled anew below.
     }
@@ -1204,6 +1312,12 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 sel.infos, sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
         }
         NoteCompiled(std::chrono::steady_clock::now() - start);
+        if (!it->second->Handle()) {
+            // Rejected by the driver (332a775): not written to the pipeline store, so the next
+            // start does not preload it; kept in the map, so its draws are skipped at once.
+            sel.fetch_shader.reset();
+            return nullptr;
+        }
 
         RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
@@ -1218,6 +1332,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         }
         sel.fetch_shader.reset();
     }
+    if (!it->second->Handle()) {
+        return nullptr; // rejected by the driver (332a775)
+    }
     it->second->bb_used = true;
     return it->second.get();
 }
@@ -1225,6 +1342,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
                                                       PendingPipeline& job) {
     if (!job.pipeline) {
+        return nullptr;
+    }
+    if (!job.pipeline->Handle()) {
+        // Rejected by the driver (332a775): kept without a handle, not stored, draws skipped.
+        graphics_pipelines[key] = std::move(job.pipeline);
         return nullptr;
     }
     if (!job.preloaded) {
@@ -1240,6 +1362,9 @@ const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey&
         }
     }
     auto& slot = graphics_pipelines[key];
+    if (slot) {
+        ForgetRemembered(); // replaced: remembered selections may name the old pipeline
+    }
     slot = std::move(job.pipeline);
     slot->bb_used = true;
     return slot.get();
@@ -1249,6 +1374,14 @@ void PipelineCache::AddWarmJob(GraphicsPipeline::SerializationSupport&& sdata) {
     if (graphics_pipelines.contains(sel.graphics_key) ||
         pending_graphics.contains(sel.graphics_key)) {
         return; // the same pipeline twice in the store
+    }
+    // bbport BB_SHADER_PRECOMPILE=1: its libraries too (vk_gpl_precompile.h), from the store's state.
+    if (gpl_precompile->Collecting() && gpl->Enabled() &&
+        GraphicsPipeline::GplEligible(instance, sel.graphics_key, sel.infos)) {
+        gpl_precompile->Add(std::hash<GraphicsPipelineKey>{}(sel.graphics_key),
+                            [build = SelectionBuild(true, GplMode::Libraries), sd = sdata]() mutable {
+                                build(sd);
+                            });
     }
     auto job = std::make_shared<PendingPipeline>();
     job->preloaded = true;
@@ -1277,6 +1410,7 @@ void PipelineCache::AddWarmJob(GraphicsPipeline::SerializationSupport&& sdata) {
 }
 
 void PipelineCache::DiscardPreloaded() {
+    gpl_precompile->Clear();
     warm_jobs.clear();
     pending_graphics.clear(); // only preloads exist while warming up
 }
@@ -1337,6 +1471,7 @@ bool PipelineCache::StartWarmJobs() {
             continue;
         }
         graphics_pipelines[warm->key] = std::move(warm->job->pipeline);
+        ForgetRemembered();
     }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - start)
@@ -1354,7 +1489,39 @@ bool PipelineCache::StartWarmJobs() {
                 previous_recent.empty() ? " (no recent list yet: all of them)" : "", later.size());
     std::fflush(stdout);
     warm_jobs.clear();
+    StartGplPrecompile();
     return true;
+}
+
+void PipelineCache::StartGplPrecompile() {
+    // bbport BB_SHADER_PRECOMPILE=1 (vk_gpl_precompile.h): after the warm-up, so the pipelines the
+    // game draws first are whole before any library is built.
+    if (!gpl_precompile->Collecting() || !gpl->Enabled()) {
+        return;
+    }
+    if (gpl_precompile->Plan(previous_recent) == 0) {
+        std::printf("GPU: shader precompilation (BB_SHADER_PRECOMPILE): no stored pipeline can be "
+                    "made of libraries\n");
+        std::fflush(stdout);
+        gpl_precompile->Clear();
+        return;
+    }
+    GplPrecompile::Hooks hooks{};
+    hooks.library_count = [this] { return gpl->Count(); };
+    hooks.valid = [this, generation = gpl->Generation()] {
+        return gpl->Enabled() && gpl->Generation() == generation;
+    };
+    if (gpl_precompile->Config().sync) {
+        // Before the game starts; on Turnip still one compile at a time (CompileGuard).
+        BbFpEnv::HostFpEnv fp_env;
+        gpl_precompile->RunSync(serialize_compiles ? 1u : WarmupThreads(instance), std::move(hooks));
+        return;
+    }
+    // One pipeline per background job: never ahead of a compile a draw waits for.
+    hooks.submit = [compiler = &Compiler()](std::function<void()> job) {
+        compiler->Submit(std::move(job), true);
+    };
+    gpl_precompile->StartAsync(std::move(hooks));
 }
 
 PipelineCache::SelectionBuildFn PipelineCache::SelectionBuild(bool preloading, GplMode mode) {
@@ -1389,12 +1556,13 @@ void PipelineCache::ResolveLinked(const GraphicsPipelineKey& key,
     }
     const std::shared_ptr<PendingPipeline> job = opt->second;
     optimizing.erase(opt);
-    if (!job->pipeline) {
+    if (!job->pipeline || !job->pipeline->Handle()) {
         slot->bb_fast_linked = false; // the linked one stays
         return;
     }
     retired.emplace_back(BbStats::frame_number.load(std::memory_order_relaxed), std::move(slot));
     slot = std::move(job->pipeline);
+    ForgetRemembered();
 }
 
 const GraphicsPipeline* PipelineCache::TryFastLink() {
@@ -1437,6 +1605,9 @@ const GraphicsPipeline* PipelineCache::TryFastLink() {
     linked->bb_fast_linked = true;
     linked->bb_used = true;
     auto& slot = graphics_pipelines[sel.graphics_key];
+    if (slot) {
+        ForgetRemembered();
+    }
     slot = std::move(linked);
     sel.fetch_shader.reset();
     return slot.get();
@@ -1531,6 +1702,10 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
             module_related_pipelines[m].emplace_back(compute_key);
         }
     }
+    if (ShaderV2::ComputeOn(instance) && it->second->v2_code.empty()) {
+        const auto params = AmdGpu::GetParams(liverpool->GetCsRegs());
+        it->second->v2_code.assign(params.code.begin(), params.code.end());
+    }
     return it->second.get();
 }
 
@@ -1562,46 +1737,14 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     const bool skip_cb_binding =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
 
+    // First pass to fill render target information needed by shader recompiler
+    // (FillColorTargets; the remembered selection makes the same).
+    const u32 num_bound = FillColorTargets(regs, key);
+
     // Only potentially animated G-buffer draws may use the extra motion attachment. The
     // ordinary stage variant is needed first to inspect the vertex shader's resources.
-    bool motion_possible = false;
-    {
-        u32 bound = 0;
-        for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
-            bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
-        }
-        motion_possible = Shader::MotionVectors::positions_address != 0 && bound >= 5 &&
-                          !regs.color_buffers[Shader::MotionVectors::Output] &&
-                          regs.depth_buffer.DepthValid() &&
-                          regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
-                          regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
-    }
+    const bool motion_possible = MotionPossible(regs, num_bound);
     sel.motion = false;
-
-    // First pass to fill render target information needed by shader recompiler
-    for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
-        const auto& col_buf = regs.color_buffers[cb];
-        if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
-            // No attachment bound or writing to it is disabled.
-            continue;
-        }
-
-        // Fill color target information
-        auto& color_buffer = key.color_buffers[cb];
-        color_buffer.data_format = col_buf.GetDataFmt();
-        color_buffer.num_format = col_buf.GetNumberFmt();
-        color_buffer.num_conversion = col_buf.GetNumberConversion();
-        color_buffer.export_format = regs.color_export_format.GetFormat(cb);
-        color_buffer.swizzle = col_buf.Swizzle();
-
-        const auto& bc = regs.blend_control[cb];
-        color_buffer.blend_self_scale =
-            bc.enable && !col_buf.info.blend_bypass &&
-            (bc.color_func == AmdGpu::BlendControl::BlendFunc::Min ||
-             bc.color_func == AmdGpu::BlendControl::BlendFunc::Max) &&
-            bc.color_src_factor == AmdGpu::BlendControl::BlendFactor::SrcColor &&
-            bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
-    }
 
     // Compile and bind shader stages
     if (!RefreshGraphicsStages(sel)) {
@@ -1609,20 +1752,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
     if (motion_possible) {
         const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
-        if (vs) {
-            // Shaders with a bone palette (motion_history.h). Small skeletons (weapons,
-            // props) also include static world pieces: the rasterizer gives those
-            // history only while their constants change.
-            for (const auto& resource : vs->buffers) {
-                if (resource.IsSpecial()) continue;
-                const auto buffer = resource.GetSharp(*vs);
-                if (buffer.Valid() && buffer.GetStride() == 16 &&
-                    Motion::ClassifyBuffer(buffer.GetSize()) != Motion::BufferRole::Other) {
-                    sel.motion = true;
-                    break;
-                }
-            }
-        }
+        // Shaders with a bone palette, or BB_OBJECT_MOTION_ALL=1 (MotionWanted).
+        sel.motion = MotionWanted(vs);
         // BB_MOTION_SELECT_LOG=1: each G-buffer vertex shader once, with its buffer sizes
         // and the selection, to find animated models that the size rule leaves out.
         static const bool select_log = [] {
@@ -1644,14 +1775,6 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                             static_cast<unsigned long long>(vs->pgm_hash),
                             sel.motion ? "ON " : "off", sizes.c_str());
             }
-        }
-        // Keep the old broad path available for visual A/B tests.
-        static const bool all_motion = [] {
-            const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
-            return value && value[0] == '1';
-        }();
-        if (all_motion) {
-            sel.motion = true;
         }
         if (sel.motion && !RefreshGraphicsStages(sel)) {
             return false;
@@ -1895,6 +2018,11 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
+    // bbport BB_SHADER_V2=shadow (upstream 0.8): the same program through translator v2, whose
+    // module is validated and dropped. Off (the default): one cached flag test per compile.
+    if (ShaderV2Shadow::Enabled()) {
+        TryShaderV2Shadow(info, runtime_info, code);
+    }
 
     vk::ShaderModule module;
 
@@ -1919,6 +2047,40 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                  patch ? *patch : std::span<const u32>{}, is_patched);
     }
     return module;
+}
+
+void PipelineCache::TryShaderV2Shadow(const Shader::Info& info,
+                                      const Shader::RuntimeInfo& runtime_info,
+                                      std::span<const u32> code) {
+    ShaderV2Shadow::StageState state;
+    GcnV2::Spirv::VertexStageInfo vertex;
+    GcnV2::Spirv::FragmentStageInfo fragment;
+    if (info.hw_stage == HwStage::Vertex) {
+        if (ShaderV2::BuildVertexStageInfo(
+                info, runtime_info, profile,
+                ShaderV2Shadow::ExportMapFromRuntimeInfo(runtime_info), vertex, state.refusal)) {
+            state.vertex = &vertex;
+            state.hash = ShaderV2::VertexStageHash(vertex);
+        }
+    } else if (info.hw_stage == HwStage::Fragment) {
+        if (ShaderV2::BuildFragmentStageInfo(info, runtime_info, profile, fragment,
+                                             state.refusal)) {
+            state.fragment = &fragment;
+            state.hash = ShaderV2::FragmentStageHash(fragment);
+        }
+    }
+    const auto ops = instance.SubgroupSupportedStages();
+    ShaderV2Shadow::Try(
+        info.pgm_hash, runtime_info, code, state,
+        {
+            .min_subgroup_size = instance.MinSubgroupSize(),
+            .max_subgroup_size = instance.MaxSubgroupSize(),
+            .vertex_size64 = instance.IsSubgroupSize64Supported(vk::ShaderStageFlagBits::eVertex),
+            .fragment_size64 =
+                instance.IsSubgroupSize64Supported(vk::ShaderStageFlagBits::eFragment),
+            .vertex_subgroup_ops = bool(ops & vk::ShaderStageFlagBits::eVertex),
+            .fragment_subgroup_ops = bool(ops & vk::ShaderStageFlagBits::eFragment),
+        });
 }
 
 PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
@@ -2061,6 +2223,9 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
                                                              std::span<const u32> spv_code) {
     std::optional<vk::ShaderModule> new_module{};
     if (gpl) {
+        if (gpl_precompile) {
+            gpl_precompile->Stop(); // its builds hold module handles
+        }
         gpl->Clear(); // libraries are keyed by module handle (vk_gpl.h)
         optimizing.clear(); // linked pipelines then stay as they are
     }
@@ -2080,6 +2245,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
                 graphics_pipelines.erase(graphics_key);
+                ForgetRemembered();
             } else if (std::holds_alternative<ComputePipelineKey>(key)) {
                 auto& compute_key = std::get<ComputePipelineKey>(key);
                 compute_pipelines.erase(compute_key);

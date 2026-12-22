@@ -12,8 +12,8 @@ import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.Map;
 
-/** Native CPU: the game's code compiled ahead of time to ARM64 (libbbaot.so, made once from the player's own game files: on the phone
- *  by the app (AotBuildService runs the Rebuild Tool's libbbrecomp.so), or on a PC with the Rebuild Tool, TOOL_URL). It is the only way
+/** Native CPU: the game's code compiled ahead of time to ARM64 (libbbaot.so, made once from the player's own game files, on the phone
+ *  by the app: AotBuildService runs the Rebuild Tool's libbbrecomp.so). It is the only way
  *  this app runs the game: there is no translator or interpreter to fall back on, so the game cannot start without a library that
  *  matches the game and this app's ABI. The files live in bbport/aot/ (libbbaot.so and libbbaot.json); run-bionic.sh loads the library
  *  (or a BB_AOT from bionic-local.sh). This class reads and checks the files, imports a picked pair, and decides whether the rebuild
@@ -24,19 +24,20 @@ final class NativeCpu {
     /** The libbbaot.json layout and the library's ABI (bbr_abi_version, docs/RECOMP_ABI.md) this app and its runtime take. */
     static final int FORMAT = 1, ABI_VERSION = 2; // ABI 2: Rebuild Tool 1.2.0 (every library of tool 1.1.0 or older is stale)
     static final String KIND = "bb-recomp-aot", SO = "libbbaot.so", JSON = "libbbaot.json";
-    /** The Rebuild Tool (Windows/Linux): its README has the step-by-step guide. */
-    static final String TOOL_URL = "https://github.com/ducvd89/Bloodborne-android-rebuild-tool";
-    /** The links of the Native CPU page: the newest tool release to download, and its guide. */
-    static final String DOWNLOAD_URL = TOOL_URL + "/releases/latest", GUIDE_URL = TOOL_URL + "#how-to-use-it";
-    /** The Rebuild Tool the app ships (assets/recomp) and the ABI version it writes: what "built by a matching tool" means. */
-    static final String TOOL_VERSION_TEXT = "1.2.0";
     /** The rebuild dialog's title and the full-screen message's text (the reason leads, see {@link Needed}). */
     static final String NEEDED_TITLE = "Native code needed";
     static final String NEEDED_TEXT = "Bloodborne runs as native ARM64 code made from your own game files. It has to be built again for this phone: once, "
         + "and your saves are not touched.";
 
-    /** Why the native code has to be built (or built again). */
-    enum Need { NONE, MISSING, ABI, GAME, OTHER }
+    /** Why the native code has to be built (or built again). UPDATE: it was built from older hook/variant catalogs than this app accepts. */
+    enum Need { NONE, MISSING, ABI, GAME, UPDATE, OTHER }
+
+    /** Older catalog hashes (libbbaot.json "catalog_hash") that this app still starts with, beside the one it ships (CATALOG_HASH). A library
+     *  with any other hash, or none, must be rebuilt before the game starts. Empty: this version requires the rebuild. When a later app version
+     *  changes the catalogs without needing that, list the hashes it may keep here (16 hex digits, e.g. "990d09c4cca6c306"): those players get
+     *  the optional "Update now / Later" prompt instead of the block. */
+    static final String[] ACCEPTED_CATALOGS = {};
+    static final String NEEDED_UPDATE = "This app update needs the game's native code to be rebuilt once before you can play.";
 
     /** A reason shown to the player as it is. */
     static final class Problem extends Exception {
@@ -63,22 +64,31 @@ final class NativeCpu {
         Match match = Match.UNKNOWN;
         String matchNote;    // the reason, for a mismatch or an unchecked match
         boolean manualOverride; // bionic-local.sh sets BB_AOT: that library is the one that runs
+        boolean catalogOld;  // built from catalogs this app does not accept any more (requireCatalog)
+        /** Applies the catalog rule: `bundled` is variants/CATALOG_HASH of the APK (null: none, nothing is blocked). */
+        State requireCatalog(String bundled) { return requireCatalog(bundled, ACCEPTED_CATALOGS); }
+        State requireCatalog(String bundled, String[] accepted) {
+            catalogOld = info != null && catalogRank(info.catalogHash, bundled, accepted) == 0;
+            return this;
+        }
         /** The runtime can load a library that fits (or the player pointed BB_AOT at one) at the next start. */
-        boolean ready() { return manualOverride || (installed && info != null && problem == null && match != Match.MISMATCH); }
-        /** Why the game cannot start, or null when it can. */
+        boolean ready() { return manualOverride || (installed && info != null && problem == null && match != Match.MISMATCH && !catalogOld); }
         /** What has to be built, or NONE when the game can start. */
         Need need() {
             if (ready()) return Need.NONE;
             if (!installed) return Need.MISSING;
             if (problem != null) return problemNeed;
             if (match == Match.MISMATCH) return Need.GAME;
+            if (catalogOld) return Need.UPDATE;
             return Need.OTHER;
         }
+        /** Why the game cannot start, or null when it can. */
         String blocker() {
             if (ready()) return null;
             if (!installed) return "libbbaot.so is missing.";
             if (problem != null) return problem;
             if (match == Match.MISMATCH) return "libbbaot.so does not match this game. " + matchNote;
+            if (catalogOld) return NEEDED_UPDATE;
             return "libbbaot.so is unusable.";
         }
     }
@@ -97,24 +107,24 @@ final class NativeCpu {
     static Info parse(String text) throws Problem {
         Object root;
         try { root = MiniJson.parse(text); }
-        catch (MiniJson.ParseException e) { throw new Problem("libbbaot.json is not readable (" + e.getMessage() + "). Copy it again from the PC."); }
+        catch (MiniJson.ParseException e) { throw new Problem("libbbaot.json is not readable (" + e.getMessage() + "). Rebuild the native code on this phone."); }
         if (!(root instanceof Map)) throw new Problem("libbbaot.json is not a bb-recomp description.");
         Map<?, ?> m = (Map<?, ?>) root;
         if (!KIND.equals(str(m, "kind"))) throw new Problem("That file is not a bb-recomp libbbaot.json.");
         long format = num(m, "format", -1);
-        if (format != FORMAT) throw new Problem("This libbbaot.json has format " + format + "; this app reads format " + FORMAT + ". Use the Rebuild Tool version that matches this app version (" + TOOL_URL + ").");
+        if (format != FORMAT) throw new Problem("This libbbaot.json has format " + format + "; this app reads format " + FORMAT + ". Rebuild the native code on this phone.");
         Info info = new Info();
         info.abiVersion = num(m, "abi_version", -1);
         if (info.abiVersion != ABI_VERSION)
             throw new Problem("This library was built for another app version (ABI version " + info.abiVersion + "; this app takes version " + ABI_VERSION
-                + "). It has to be built again: on the phone in the app, or with Rebuild Tool " + TOOL_VERSION_TEXT + " or newer (" + TOOL_URL + ").", Need.ABI);
+                + "). It has to be built again on this phone.", Need.ABI);
         info.gameId = str(m, "game_id"); info.gameVersion = str(m, "game_version"); info.gameTitle = str(m, "game_title");
         info.imageHash = str(m, "image_hash"); info.tool = str(m, "tool"); info.created = str(m, "created"); info.soSha256 = str(m, "so_sha256");
         info.catalogHash = str(m, "catalog_hash"); info.compilerVersion = str(m, "compiler_version"); // null: made by a tool before delta rebuilds
         info.unitCount = num(m, "unit_count", 0); info.functionCount = num(m, "function_count", 0); info.soSize = num(m, "so_size", 0);
         info.abiFlags = num(m, "abi_flags", 0);
         if (info.imageHash == null || info.imageHash.length() != 16 || info.soSha256 == null || info.soSha256.length() != 64 || info.soSize <= 0 || info.unitCount <= 0)
-            throw new Problem("libbbaot.json is incomplete (image hash, size or unit count missing). Copy it again from the PC.");
+            throw new Problem("libbbaot.json is incomplete (image hash, size or unit count missing). Rebuild the native code on this phone.");
         return info;
     }
 
@@ -251,7 +261,7 @@ final class NativeCpu {
             int n;
             while ((n = in.read(buf)) > 0) sha.update(buf, 0, n);
             if (!hex(sha.digest()).equalsIgnoreCase(info.soSha256))
-                return "libbbaot.so does not match its libbbaot.json (checksum): the file is damaged. Copy or import it again from the PC.";
+                return "libbbaot.so does not match its libbbaot.json (checksum): the file is damaged. Rebuild it on this phone, or import it again.";
         } catch (Exception e) { return "libbbaot.so cannot be read: " + e.getMessage(); }
         try { SafeWrite.write(verifiedMarker(base), key + "\n"); } catch (IOException ignored) {}
         return null;
@@ -273,7 +283,7 @@ final class NativeCpu {
         if (n < 20 || h[0] != 0x7f || h[1] != 'E' || h[2] != 'L' || h[3] != 'F') return "libbbaot.so is not an ELF library.";
         if (h[4] != 2 || h[5] != 1) return "libbbaot.so is not a 64-bit little-endian library.";
         int type = (h[16] & 0xff) | (h[17] & 0xff) << 8, machine = (h[18] & 0xff) | (h[19] & 0xff) << 8;
-        if (machine != 183) return "libbbaot.so is not for ARM64 phones (machine " + machine + "): was it built with --target x86_64?";
+        if (machine != 183) return "libbbaot.so is not for ARM64 phones (machine " + machine + ").";
         if (type != 3) return "libbbaot.so is not a shared library.";
         return null;
     }
@@ -323,15 +333,21 @@ final class NativeCpu {
 
     // ---------------------------------------------------------------- the game folder's own copy
 
-    enum SyncKind { NONE, UNCHANGED, IMPORTED, FAILED }
+    enum SyncKind { NONE, UNCHANGED, IMPORTED, KEPT, FAILED } // KEPT: the folder's pair is from older catalogs than the installed one
     /** What syncFromGame did. */
     static final class Sync { SyncKind kind = SyncKind.NONE; Info info; String problem; Need need = Need.OTHER; }
 
-    /** The game folder made by the rebuild tool (bb-recomp --pkgs) holds aot/libbbaot.so and aot/libbbaot.json. The runtime cannot load a
+    /** The game folder may hold aot/libbbaot.so and aot/libbbaot.json (the copy a build on the phone leaves there). The runtime cannot load a
      *  library from shared storage (noexec), so they are copied into bbport/aot/ here. Nothing is copied
      *  again while the installed pair is the folder's (same description, so same build and checksum, and the same size). A pair that fails
      *  the checks (ABI, game, checksum) is reported and leaves what is installed alone. Blocking: not for the UI thread. */
     static Sync syncFromGame(File base, File gameDir, String gameId, String gameVersion, Progress progress) {
+        return syncFromGame(base, gameDir, gameId, gameVersion, null, progress);
+    }
+    static Sync syncFromGame(File base, File gameDir, String gameId, String gameVersion, String bundled, Progress progress) {
+        return syncFromGame(base, gameDir, gameId, gameVersion, bundled, ACCEPTED_CATALOGS, progress);
+    }
+    static Sync syncFromGame(File base, File gameDir, String gameId, String gameVersion, String bundled, String[] accepted, Progress progress) {
         Sync result = new Sync();
         if (gameDir == null) return result;
         File srcSo = new File(new File(gameDir, "aot"), SO), srcJson = new File(new File(gameDir, "aot"), JSON);
@@ -344,6 +360,13 @@ final class NativeCpu {
             File so = so(base);
             if (installedJson != null && installedJson.equals(jsonText) && so.isFile() && so.length() == srcSo.length() && so.length() == info.soSize) {
                 result.kind = SyncKind.UNCHANGED; result.info = info; return result;
+            }
+            // A pair from older catalogs (say the folder's copy could not be replaced after a rebuild) never replaces a newer library that
+            // fits: it would block the start again after every rebuild.
+            State installed = state(base, deviceImageHash(base, true), gameId, gameVersion);
+            if (installed.info != null && installed.problem == null && installed.match != Match.MISMATCH
+                    && catalogRank(info.catalogHash, bundled, accepted) < catalogRank(installed.info.catalogHash, bundled, accepted)) {
+                result.kind = SyncKind.KEPT; result.info = installed.info; return result;
             }
             try (InputStream in = new java.io.FileInputStream(srcSo)) {
                 result.info = install(base, jsonText, in, srcSo.length(), gameId, gameVersion, progress);
@@ -364,10 +387,11 @@ final class NativeCpu {
     /** The trigger rule at the game's start: whether the native code has to be built, and why; null when the game can start. `sync` is what
      *  syncFromGame did with the game folder's aot/ (null: not run) and `state` the start state (startState: the checksum checked).
      *  The game starts when the installed library fits (it may have come from the folder's aot/ just now, or earlier by hand). Else
-     *  the reason is, in this order: the folder's aot/ pair was refused (another app version = ABI, another game build, damaged), only one
+     *  the reason is, in this order: an installed library that is only too old for this app (UPDATE, whatever the folder holds), the folder's aot/ pair was refused (another app version = ABI, another game build, damaged), only one
      *  of its two files is there, the installed library does not fit (the same kinds), or there is no native code at all. */
     static Needed needed(File gameDir, Sync sync, State state) {
         if (gameDir == null || state.ready()) return null;
+        if (state.installed && state.need() == Need.UPDATE) return new Needed(Need.UPDATE, state.blocker());
         if (sync != null && sync.kind == SyncKind.FAILED && sync.problem != null) return new Needed(sync.need, sync.problem);
         File aot = new File(gameDir, "aot");
         boolean hasSo = new File(aot, SO).isFile(), hasJson = new File(aot, JSON).isFile();
@@ -421,6 +445,13 @@ final class NativeCpu {
 
     static String megabytes(long bytes) { return String.format(Locale.ROOT, "%.0f MB", bytes / 1048576.0); }
 
+    /** 2: built from the app's catalogs (or the APK has no CATALOG_HASH: all are equal), 1: from an accepted older one, 0: must be rebuilt. */
+    static int catalogRank(String libraryCatalogHash, String bundled, String[] accepted) {
+        if (!AotBuild.outdated(libraryCatalogHash, bundled)) return 2;
+        if (libraryCatalogHash != null) for (String a : accepted) if (a.equalsIgnoreCase(libraryCatalogHash.trim())) return 1;
+        return 0;
+    }
+
     /** The library works but its hook/variant catalogs are not the ones this app ships (libbbaot.json has another catalog_hash, or none: an older tool):
      *  the newest fixes are inactive. `bundled` is variants/CATALOG_HASH of the APK (null: none, never outdated). */
     static boolean outdated(Info info, String bundled) { return info != null && AotBuild.outdated(info.catalogHash, bundled); }
@@ -432,6 +463,7 @@ final class NativeCpu {
         if (!s.installed) return "Required: not installed";
         if (s.problem != null || s.info == null) return "Installed, but unusable: rebuild it";
         if (s.match == Match.MISMATCH) return "Another game version: rebuild it";
+        if (s.catalogOld) return "App updated: rebuild required";
         return "Ready";
     }
 }

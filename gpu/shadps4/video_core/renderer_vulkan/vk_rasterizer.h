@@ -24,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_shader_v2_compute.h"
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace AmdGpu {
@@ -213,8 +214,15 @@ public:
     /// (EVENT_WRITE_EOP/EOS) written by the GPU itself once the work recorded before it is done,
     /// as the command processor does: a buffer marker into the game's memory, where the CPU sees
     /// it. Registered for WAIT_REG_MEM like the CPU-written ones. False (the caller signals it
-    /// from the CPU): not in GPU-visible guest memory, no VK_AMD_buffer_marker, BB_GPU_LABELS=0.
+    /// from the CPU): not in GPU-visible guest memory, no VK_AMD_buffer_marker, BB_GPU_LABELS not 1 (the default).
     bool WriteLabelOnGpu(VAddr address, u64 value, u32 num_bytes);
+    /// BB_GPU_LABELS=1; BB_GPU_LABELS_PORTABLE=1 (or no VK_AMD_buffer_marker) for portable updates.
+    static bool GpuLabelsRequested();
+    bool PortableGpuLabels() const;
+    /// One line at start: who writes the end-of-pipe labels.
+    void ReportLabelPath() const;
+    /// bbport: VramPressure's reclaim hook: frees evicted textures where this thread may.
+    static bool ReclaimMemory(void* rasterizer);
     /// bbport: a ZPASS_DONE event (the game's occlusion query) at `address` for `pairs` depth
     /// blocks, in stream order (vk_occlusion.h). False when it is left to the caller (the old
     /// memory model).
@@ -369,6 +377,9 @@ private:
                   const IndirectDraw* indirect = nullptr);
     /// Everything of a direct dispatch after the pipeline selection (GPU thread or stage B).
     void DispatchRecord(const ComputePipeline* pipeline);
+    /// bbport BB_SHADER_V2=on: the v2 pipeline and descriptors of the dispatch just bound, or
+    /// null to run `pipeline` as bound.
+    ShaderV2Compute::Bound* PrepareV2Dispatch(const ComputePipeline* pipeline);
     /// The compute registers of the dispatch being recorded.
     const AmdGpu::ComputeProgram& CsRegs() const;
     static void RunDrawPacket(void* rasterizer, const u8* packet, u32 size);
@@ -490,6 +501,7 @@ private:
         u64 offset;
         u32 size;
         bool is_written;
+        VAddr guest = 0; ///< bbport: the game's address it binds (0: unknown)
     };
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
     /// bbport: buffer ranges the draw being recorded reads or writes besides bound_buffers (vertex
@@ -507,6 +519,7 @@ private:
 
     u32 set_write_index{};
     Pipeline::DescriptorWrites set_writes;
+    std::unique_ptr<ShaderV2Compute> v2_compute;
     Shader::PushData push_data;
 
     // bbport: bindings point at their description instead of copying it (a hot spot): into
@@ -681,6 +694,7 @@ private:
     bool pipeline_is_compute = false; ///< bbport: the bound pipeline of BindResources
     bool scene_debug_frame = false; ///< BB_SCENE_DEBUG: this frame's passes are printed
     u32 preupload_frame = ~0u; ///< bbport: frame of the last background pre-upload
+    u32 vma_frame = 0;         ///< bbport: frames counted for VMA's budget (OnSubmit)
     bool PendingWriteOverlaps(VAddr address, u64 size);
     /// bbport (BB_FAULT_DRAIN): before a write fault of the GPU command thread changes the caches
     /// for [addr, addr + size): waits for the draw recording thread only when a queued packet may

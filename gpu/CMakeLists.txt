@@ -82,6 +82,8 @@ find_program(GLSLANG_COMPILER NAMES glslang glslangValidator REQUIRED)
 
 set(SIRIT_USE_SYSTEM_SPIRV_HEADERS OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/sirit EXCLUDE_FROM_ALL)
+# bbport: shader translator v2 (gpu/shader, upstream's GCN -> SPIR-V), used only under BB_SHADER_V2.
+add_subdirectory(shader)
 
 # bbport: FSR 3.1 temporal upscaling / frame generation, native Vulkan (MIT, FireBurn/FSR-Vulkan).
 set(FFX_VK_PORTABLE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -230,6 +232,7 @@ if (NOT ANDROID)
 endif()
 target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum
     tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::X11 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
+target_link_libraries(bbgpu PRIVATE bbshaderv2)
 
 # Explicit test targets; neither launches the game nor needs a Vulkan device.
 add_executable(motion-history-test EXCLUDE_FROM_ALL ../tests/test_motion_history.cpp)
@@ -244,9 +247,28 @@ target_include_directories(ui-composition-test PRIVATE ..)
 add_executable(cp-decoder-test EXCLUDE_FROM_ALL ../tests/test_cp_decoder.cpp cp/cp_decoder.cpp)
 target_compile_options(cp-decoder-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(cp-decoder-test PRIVATE cp)
+# Pipeline-library precompilation policy (BB_SHADER_PRECOMPILE): no Vulkan device.
+add_executable(gpl-precompile-test EXCLUDE_FROM_ALL ../tests/test_gpl_precompile.cpp
+               shadps4/video_core/renderer_vulkan/vk_gpl_precompile.cpp)
+target_compile_options(gpl-precompile-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(gpl-precompile-test PRIVATE shadps4)
+# BB_CP_FASTPATH: the batched register walk against the regular one (tests/test_cp_fastpath.cpp).
+add_executable(cp-fastpath-test EXCLUDE_FROM_ALL ../tests/test_cp_fastpath.cpp
+    shadps4/video_core/amdgpu/cp_fastpath.cpp shadps4/video_core/amdgpu/regs.cpp)
+target_compile_options(cp-fastpath-test PRIVATE -UNDEBUG)
+target_include_directories(cp-fastpath-test PRIVATE shim shadps4 third_party/gcn/include)
+target_link_libraries(cp-fastpath-test PRIVATE fmt::fmt Boost::headers)
+# A refused GPU allocation: the retries and their timing (tests/test_vram_retry.cpp).
+add_executable(vram-retry-test EXCLUDE_FROM_ALL ../tests/test_vram_retry.cpp)
+target_compile_options(vram-retry-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(vram-retry-test PRIVATE shadps4)
 add_executable(settings-test EXCLUDE_FROM_ALL ../tests/test_settings.cpp shim/bbport_settings.cpp)
 target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(settings-test PRIVATE .. shim)
+
+add_executable(cloth-time-test EXCLUDE_FROM_ALL ../tests/test_cloth_time.cpp)
+target_compile_options(cloth-time-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(cloth-time-test PRIVATE shim)
 
 # The game-code hooks' trampoline, run on an x86-64 host against fake game functions (tests/test_guest_code_hooks.cpp).
 # ninja -C out/gpu guest-code-hooks-test.
